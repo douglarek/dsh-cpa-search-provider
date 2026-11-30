@@ -291,6 +291,11 @@ function blockedPageReason(url, html) {
   return "";
 }
 
+function modelRefusal(text) {
+  if (text.length > 240) return false;
+  return /(can['’]?t|cannot|couldn['’]?t|unable to|not able to)\s+(access|read|retrieve|open)|无法(访问|读取|提取|获取)|不能访问|访问不了/i.test(text);
+}
+
 export class CpaSearchProvider {
   constructor(id, config, resolver) {
     this.id = id;
@@ -517,6 +522,13 @@ export class CpaFetchProvider {
         throw new CpaWebError(
           `CPA read returned no text for ${target}.`,
           "WEB_PROVIDER_ERROR",
+          cause ? { cause } : undefined,
+        );
+      }
+      if (modelRefusal(text)) {
+        throw new CpaWebError(
+          `CPA read could not reach ${target}: ${text.slice(0, 120)}`,
+          "WEB_BLOCKED_INTERSTITIAL",
           cause ? { cause } : undefined,
         );
       }
