@@ -15,6 +15,7 @@
  */
 
 import { execFileSync } from "node:child_process";
+import { BrowserBridge } from "./lib/browser-bridge.js";
 
 const DEFAULTS = {
   endpoint: "",
@@ -277,6 +278,19 @@ function looksEmptyHtml(content) {
   return visible.length < 40;
 }
 
+function blockedPageReason(url, html) {
+  if (/wappoc_appmsgcaptcha/i.test(url)) return "WeChat verification";
+  if (/secitptpage\/template\/verify/i.test(html)) return "WeChat verification";
+  if (html.includes("环境异常") && /(完成验证|验证后即可继续访问)/.test(html)) {
+    return "WeChat verification";
+  }
+  if (/(challenge-platform|cf-chl-|_cf_chl_opt)/.test(html) && /(Just a moment|Verify you are human|Enable JavaScript and cookies)/i.test(html)) {
+    return "Cloudflare challenge";
+  }
+  if (/Attention Required! \| Cloudflare/i.test(html)) return "Cloudflare block";
+  return "";
+}
+
 export class CpaSearchProvider {
   constructor(id, config, resolver) {
     this.id = id;
@@ -321,10 +335,11 @@ export class CpaSearchProvider {
 }
 
 export class CpaFetchProvider {
-  constructor(id, config, resolver) {
+  constructor(id, config, resolver, browser) {
     this.id = id;
     this.config = config;
     this.resolver = resolver;
+    this.browser = browser;
     this.title = "CPA Fetch";
     this.description = {
       en: "Fetches static pages directly over HTTP(S), then falls back to model-mediated reading for empty, JavaScript, or login-walled pages.",
@@ -342,27 +357,59 @@ export class CpaFetchProvider {
 
   async fetch(request, signal) {
     const target = httpUrl(request?.url);
+    let direct;
+    let directError;
     try {
-      const result = await this.fetchDirect(target, signal);
-      if (
-        this.config.readFallback &&
-        result.body.kind === "html" &&
-        looksEmptyHtml(result.body.content)
-      ) {
-        return await this.readViaModel(target, signal);
-      }
-      if (
-        this.config.readFallback &&
-        result.body.kind === "text" &&
-        !result.body.content.trim()
-      ) {
-        return await this.readViaModel(target, signal);
-      }
-      return result;
+      direct = await this.fetchDirect(target, signal);
     } catch (error) {
-      if (!this.config.readFallback) throw error;
-      return await this.readViaModel(target, signal, error);
+      directError = error;
     }
+
+    const blocked = direct ? blockedPageReason(direct.url, direct.body.kind === "html" ? direct.body.content : "") : "";
+    const empty = direct ? (direct.body.kind === "html" ? looksEmptyHtml(direct.body.content) : !direct.body.content.trim()) : true;
+    if (direct !== undefined && blocked === "" && !empty) return direct;
+
+    let failure = directError;
+    if (failure === undefined) {
+      failure = new CpaWebError(
+        `${target} returned no usable body${blocked ? ` (${blocked})` : ""}.`,
+        blocked ? "WEB_BLOCKED_INTERSTITIAL" : "WEB_EMPTY_BODY",
+      );
+    }
+
+    if (this.browser?.connected) {
+      try {
+        return this.textResult(await this.browser.render(target, { signal }), target);
+      } catch (error) {
+        failure =
+          error instanceof CpaWebError
+            ? error
+            : new CpaWebError(
+                String(error?.message ?? error),
+                error?.code ?? "WEB_BROWSER_FAILED",
+                { cause: error },
+              );
+      }
+    }
+
+    if (this.config.readFallback) return await this.readViaModel(target, signal, failure);
+    throw failure;
+  }
+
+  textResult(rendered, target) {
+    const content =
+      rendered.title && !rendered.text.startsWith(rendered.title)
+        ? `${rendered.title}\n\n${rendered.text}`
+        : rendered.text;
+    return {
+      url: rendered.url || target,
+      statusCode: 200,
+      body: {
+        kind: "text",
+        content: content.length > this.config.maxChars ? content.slice(0, this.config.maxChars) : content,
+      },
+      truncated: content.length > this.config.maxChars,
+    };
   }
 
   async fetchDirect(target, signal) {
@@ -497,18 +544,56 @@ export class CpaFetchProvider {
 }
 
 export const name = "@douglarek/dsh-cpa-search-provider";
-export const inject = ["web"];
+export const inject = ["web", "connection"];
 
 export function apply(ctx, input) {
   const config = normalizeConfig(input);
   const resolver = new ApiKeyResolver(config.apiKey);
+
+  const browser = new BrowserBridge();
+
+  ctx.effect(() => {
+    const disposeTask = ctx.connection.fetch.register({
+      path: "/api/cpa-fetch/browser/task",
+      methods: ["GET"],
+      requestBody: "buffered",
+      fetch: async (request) => {
+        const wait = Number(new URL(request.url).searchParams.get("wait") ?? 0);
+        const task = await browser.take(
+          Number.isFinite(wait) ? Math.min(wait, 30_000) : 0,
+          request.signal,
+        );
+        return task === null ? new Response(null, { status: 204 }) : Response.json(task);
+      },
+    });
+    const disposeResult = ctx.connection.fetch.register({
+      path: "/api/cpa-fetch/browser/result",
+      methods: ["POST"],
+      requestBody: "buffered",
+      fetch: async (request) => {
+        let body = null;
+        try {
+          body = await request.json();
+        } catch {
+          return Response.json({ ok: false }, { status: 400 });
+        }
+        const settled = browser.settle(body);
+        return Response.json({ ok: settled }, { status: settled ? 200 : 409 });
+      },
+    });
+    return () => {
+      disposeResult();
+      disposeTask();
+      browser.dispose();
+    };
+  }, `${name}: browser bridge`);
 
   ctx.effect(() => {
     const disposeSearch = ctx.web.registerSearchProvider(
       new CpaSearchProvider(config.searchProviderId, config, resolver),
     );
     const disposeFetch = ctx.web.registerFetchProvider(
-      new CpaFetchProvider(config.fetchProviderId, config, resolver),
+      new CpaFetchProvider(config.fetchProviderId, config, resolver, browser),
     );
     return () => {
       disposeFetch();

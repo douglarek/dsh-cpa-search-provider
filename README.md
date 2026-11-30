@@ -4,6 +4,8 @@ A CPA Responses web search and fetch provider for DeepSeek Harness.
 
 - `cpa-search` calls an OpenAI-compatible `/responses` endpoint with `web_search_preview` and returns the model answer plus grounded sources.
 - `cpa-fetch` fetches static pages directly over HTTP(S); when the response has no useful body, or the page is JavaScript/login-walled, it falls back to model-mediated reading.
+- `cpa-fetch` fetches static pages directly over HTTP(S); a verification interstitial, an empty body, or a read failure moves on to the DSH desktop client's built-in browser (an isolated `<webview>` guest), then to model-mediated reading.
+- Ships a client half (`client.js`) that only activates in the DSH desktop app; without it the provider degrades to the HTTP and model paths.
 - No DuckDuckGo, Python, MCP, uvx, or npm runtime dependencies. Node.js built-ins only.
 
 The bundle registers two providers; it does **not** bundle an endpoint, a credential, or a provider selection.
@@ -78,6 +80,17 @@ The provider is unavailable until both `endpoint` and `apiKey` are configured. T
 `cpa-search` sends the query to `/responses` with `tools: [{ type: "web_search_preview" }]`. It extracts the final `message` text and any `web_search_call.action.sources` or citation annotations, then returns them through the DSH search-provider contract.
 
 `cpa-fetch` first performs a direct `fetch()` with a browser-like User-Agent, follows redirects, decodes the response, and returns raw HTML or text. If the body is empty or effectively unreadable, it calls the model with the page URL and a “read this page” prompt, then returns the extracted text as a successful fetch result.
+
+## Limitations
+## Built-in browser fallback
+
+The provider runs in a plain Node child process of the desktop shell and cannot reach its Electron objects, so the render travels through the app's own renderer instead: the client half long-polls `/api/cpa-fetch/browser/task`, opens `window.dshDesktop.browser.acquire("cpa-fetch")`, attaches a hidden `<webview>` (offscreen, 1280x900) in that lease's partition, navigates, reads the DOM with `executeJavaScript`, and posts the text back to `/api/cpa-fetch/browser/result`.
+
+- No system browser is spawned and no third-party renderer is contacted; the page renders in the app's own Chromium.
+- The guest uses its own partition (`dsh-sidebar-browser-<uuid>` keyed by the `cpa-fetch` workspace id), so the user's sidebar tabs and cookies are untouched.
+- Each job is one lease; the webview is removed and the lease released in `finally`, and the host aborts the job when the caller's signal aborts.
+- Only `http:`/`https:` navigation is possible (the shell's `allowedNavigation` rejects credentials and its own origin), and the job is rejected when the render lands on `/mp/wappoc_appmsgcaptcha`.
+- With no polling client (plain browser GUI, headless host), `fetch()` fails fast with `WEB_BLOCKED_INTERSTITIAL` instead of waiting.
 
 ## Limitations
 
