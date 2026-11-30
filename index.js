@@ -26,10 +26,69 @@ const DEFAULTS = {
   fetchProviderId: "cpa-fetch",
   searchTimeoutMs: 60_000,
   fetchTimeoutMs: 30_000,
-  maxChars: 100_000,
-  maxBytes: 2_000_000,
+  maxChars: 200_000,
+  maxBytes: 5_000_000,
   readFallback: true,
 };
+
+/**
+ * Browser-shaped User-Agent for direct requests. The platform token is not
+ * decorative: mp.weixin.qq.com answers a Linux desktop UA with its
+ * `wappoc_appmsgcaptcha` interstitial and the article itself to a Windows
+ * one, so a "Linux" UA turns every WeChat link into a fallback render.
+ */
+const BROWSER_USER_AGENT =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+  "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
+
+/** Subtrees whose text is never page content. */
+const NON_CONTENT_ELEMENTS =
+  "script|style|noscript|template|svg|canvas|iframe|object|embed";
+
+/**
+ * Drop comments and non-content subtrees before the size caps apply. Article
+ * pages ship megabytes of inline script and style; without this the capped
+ * prefix of a real page can contain no article text at all.
+ * @param html - the decoded HTML body.
+ * @returns the same markup with comments and non-content elements removed.
+ */
+function stripNonContentHtml(html) {
+  return html
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(
+      new RegExp(`<(${NON_CONTENT_ELEMENTS})\\b[\\s\\S]*?<\\/\\1>`, "gi"),
+      " ",
+    );
+}
+
+/** Inline declaration that keeps a subtree out of the rendered page. */
+const HAS_HIDDEN_VISIBILITY = /visibility\s*:\s*(?:hidden|collapse)\b/i;
+const HIDDEN_VISIBILITY = /visibility\s*:\s*(?:hidden|collapse)\b\s*;?/gi;
+
+/**
+ * Drop inline `visibility: hidden` declarations. Article pages ship the body
+ * hidden and reveal it from an inline script — WeChat's `js_content` carries
+ * `visibility: hidden; opacity: 0` — and a static fetch never runs that script,
+ * while the HTML-to-markdown renderer drops hidden subtrees. Only
+ * `visibility` is touched: `display: none` mostly marks menus and icons.
+ * @param html - the sanitized HTML body.
+ * @returns the markup with those declarations removed.
+ */
+function revealScriptHiddenContent(html) {
+  return html.replace(
+    /style\s*=\s*(["'])([\s\S]*?)\1/gi,
+    (match, quote, declarations) => {
+      if (!HAS_HIDDEN_VISIBILITY.test(declarations)) return match;
+      const kept = declarations
+        .replace(HIDDEN_VISIBILITY, "")
+        .replace(/\s*;\s*;+/g, ";")
+        .replace(/^;\s*/, "")
+        .replace(/;\s*$/, "")
+        .trim();
+      return kept ? `style=${quote}${kept}${quote}` : "";
+    },
+  );
+}
 
 class CpaWebError extends Error {
   constructor(message, code = "WEB_PROVIDER_ERROR", options) {
@@ -268,9 +327,7 @@ async function postResponses(config, resolver, prompt, signal, timeoutMs) {
 }
 
 function looksEmptyHtml(content) {
-  const visible = content
-    .replace(/<!--[\s\S]*?-->/g, " ")
-    .replace(/<(script|style|noscript|template|svg|canvas|iframe)\b[\s\S]*?<\/\1>/gi, " ")
+  const visible = stripNonContentHtml(content)
     .replace(/<[^>]+>/g, " ")
     .replace(/&[a-z0-9#]+;/gi, " ")
     .replace(/\s+/g, " ")
@@ -423,9 +480,7 @@ export class CpaFetchProvider {
       const response = await fetch(target, {
         redirect: "follow",
         headers: {
-          "User-Agent":
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
-            "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+          "User-Agent": BROWSER_USER_AGENT,
           Accept:
             "text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.8",
           "Accept-Language": "en-US,en;q=0.9,zh-CN;q=0.8",
@@ -461,21 +516,23 @@ export class CpaFetchProvider {
         !contentType;
 
       let body;
+      let truncatedByChars = false;
       if (isHtml) {
+        const cleaned = revealScriptHiddenContent(stripNonContentHtml(text));
+        truncatedByChars = cleaned.length > this.config.maxChars;
         body = {
           kind: "html",
-          content:
-            text.length > this.config.maxChars
-              ? text.slice(0, this.config.maxChars)
-              : text,
+          content: truncatedByChars
+            ? cleaned.slice(0, this.config.maxChars)
+            : cleaned,
         };
       } else if (isText) {
+        truncatedByChars = text.length > this.config.maxChars;
         body = {
           kind: "text",
-          content:
-            text.length > this.config.maxChars
-              ? text.slice(0, this.config.maxChars)
-              : text,
+          content: truncatedByChars
+            ? text.slice(0, this.config.maxChars)
+            : text,
         };
       } else {
         throw new CpaWebError(
@@ -488,7 +545,7 @@ export class CpaFetchProvider {
         url: response.url || target,
         statusCode: response.status,
         body,
-        truncated: truncatedByBytes || text.length > this.config.maxChars,
+        truncated: truncatedByBytes || truncatedByChars,
       };
     } catch (error) {
       if (error instanceof CpaWebError) throw error;

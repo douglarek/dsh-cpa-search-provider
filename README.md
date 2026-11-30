@@ -69,8 +69,8 @@ To pin the built-in web tools to this provider:
 | `fetchProviderId` | `cpa-fetch` | Fetch provider id registered with `ctx.web` |
 | `searchTimeoutMs` | `60000` | Search timeout |
 | `fetchTimeoutMs` | `30000` | Fetch/model-read timeout |
-| `maxChars` | `100000` | Character cap for returned content |
-| `maxBytes` | `2000000` | Byte cap for fetched responses |
+| `maxChars` | `200000` | Character cap for returned content |
+| `maxBytes` | `5000000` | Byte cap for fetched responses |
 | `readFallback` | `true` | Fall back to model reading when direct fetch fails or returns no useful body |
 
 The provider is unavailable until both `endpoint` and `apiKey` are configured. The `!` command in `apiKey` is executed lazily on the first request; `available()` never starts a subprocess.
@@ -79,7 +79,7 @@ The provider is unavailable until both `endpoint` and `apiKey` are configured. T
 
 `cpa-search` sends the query to `/responses` with `tools: [{ type: "web_search_preview" }]`. It extracts the final `message` text and any `web_search_call.action.sources` or citation annotations, then returns them through the DSH search-provider contract.
 
-`cpa-fetch` first performs a direct `fetch()` with a browser-like User-Agent, follows redirects, decodes the response, and returns raw HTML or text. If the body is empty or effectively unreadable, it calls the model with the page URL and a “read this page” prompt, then returns the extracted text as a successful fetch result.
+`cpa-fetch` first performs a direct `fetch()` with a desktop Windows Chrome User-Agent, follows redirects, and decodes the response. That UA is not decoration: `mp.weixin.qq.com` answers a Linux desktop UA with its verification interstitial and serves the article to a Windows one. HTML then loses comments and `script`/`style`/`noscript`/`template`/`svg`/`canvas`/`iframe`/`object`/`embed` subtrees, and inline `visibility: hidden` declarations are removed because article pages ship the body hidden and reveal it from JavaScript; without those steps the size caps and the HTML-to-markdown renderer would both discard the article. If the body is empty or effectively unreadable, it calls the model with the page URL and a “read this page” prompt, then returns the extracted text as a successful fetch result.
 
 ## Limitations
 ## Built-in browser fallback
