@@ -17,6 +17,8 @@
 import { execFileSync } from "node:child_process";
 import { BrowserBridge } from "./lib/browser-bridge.js";
 import {
+  htmlToMarkdown,
+  readHintParagraph,
   revealScriptHiddenContent,
   stripNonContentHtml,
 } from "./lib/html-to-markdown.js";
@@ -32,6 +34,7 @@ const DEFAULTS = {
   fetchTimeoutMs: 30_000,
   maxChars: 200_000,
   maxBytes: 5_000_000,
+  readHintChars: 10_000,
   readFallback: true,
 };
 
@@ -88,6 +91,12 @@ export function normalizeConfig(input = {}) {
     ),
     maxChars: clampInt(config.maxChars, DEFAULTS.maxChars, 1_000, 500_000),
     maxBytes: clampInt(config.maxBytes, DEFAULTS.maxBytes, 1_024, 10_000_000),
+    readHintChars: clampInt(
+      config.readHintChars,
+      DEFAULTS.readHintChars,
+      0,
+      1_000_000,
+    ),
     readFallback: config.readFallback !== false,
   };
 }
@@ -496,8 +505,18 @@ export class CpaFetchProvider {
         );
       }
 
+      const finalUrl = response.url || target;
+      if (body.kind === "html") {
+        const hint = this.readHint(finalUrl, body.content);
+        if (hint !== "") {
+          const bodyTag = /<body\b[^>]*>/i.exec(body.content);
+          const at = bodyTag === null ? 0 : bodyTag.index + bodyTag[0].length;
+          body.content =
+            body.content.slice(0, at) + hint + body.content.slice(at);
+        }
+      }
       return {
-        url: response.url || target,
+        url: finalUrl,
         statusCode: response.status,
         body,
         truncated: truncatedByBytes || truncatedByChars,
@@ -512,6 +531,28 @@ export class CpaFetchProvider {
     } finally {
       timeout.dispose();
     }
+  }
+
+  /**
+   * The one-line hint that points a whole-page reader at `web_read`, or an
+   * empty string when the page is short, blocked, or the hint is disabled.
+   * Long Markdown is the trigger, not long markup: article pages carry most of
+   * their bytes in scripts that never reach the reader.
+   * @param url - final URL of the page.
+   * @param html - the sanitized page body.
+   * @returns the marked HTML paragraph, or "".
+   */
+  readHint(url, html) {
+    const threshold = this.config.readHintChars;
+    if (threshold <= 0 || html.length <= threshold) return "";
+    if (blockedPageReason(url, html) !== "") return "";
+    const markdown = htmlToMarkdown(html);
+    if (markdown.length <= threshold) return "";
+    return readHintParagraph(
+      "This page is long (" + markdown.length + " characters of text). To " +
+        "read it in sections without loading all of it at once, call " +
+        "<code>web_read</code> with the same URL; it returns an outline first.",
+    );
   }
 
   async readViaModel(target, signal, cause) {

@@ -13,6 +13,7 @@ import { defineTool } from "@deepseek-ai/dsh-tools";
 import {
   htmlToMarkdown,
   revealScriptHiddenContent,
+  stripReadHint,
   stripNonContentHtml,
 } from "./lib/html-to-markdown.js";
 import { readWindow, splitSections } from "./lib/page-text.js";
@@ -193,7 +194,7 @@ export function apply(ctx, input) {
     const raw = result.body.content;
     const markdown = result.body.kind === "html"
       ? htmlToMarkdown(
-          revealScriptHiddenContent(stripNonContentHtml(raw)),
+          revealScriptHiddenContent(stripNonContentHtml(stripReadHint(raw))),
         ).trim()
       : raw.trim();
     if (markdown === "") {
@@ -238,8 +239,8 @@ export function apply(ctx, input) {
       limit: {
         type: "number",
         description:
-          "Maximum characters to return. Defaults to " + config.defaultLimit +
-          "; at most " + config.maxLimit + ".",
+          "Maximum characters to return, between " + config.minLimit +
+          " and " + config.maxLimit + ". Defaults to " + config.defaultLimit + ".",
       },
     },
     output: {
