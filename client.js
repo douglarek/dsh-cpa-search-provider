@@ -111,7 +111,10 @@ window.__ModuleLoader__.load({
           while (!stopped) {
             try {
               const response = await fetch(`${TASK_URL}?wait=20000`, { cache: 'no-store' })
-              if (response.status === 204) continue
+              if (response.status === 204) {
+                await sleep(250)
+                continue
+              }
               if (!response.ok) {
                 await sleep(2000)
                 continue
