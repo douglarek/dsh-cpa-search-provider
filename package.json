@@ -1,7 +1,7 @@
 {
   "name": "@douglarek/dsh-cpa-search-provider",
-  "version": "0.3.1",
-  "description": "CPA Responses web search and fetch provider for DeepSeek Harness, with zero runtime dependencies",
+  "version": "0.4.0",
+  "description": "CPA Responses web search and fetch provider for DeepSeek Harness, with zero npm runtime dependencies and sectioned page reading",
   "type": "module",
   "license": "MIT",
   "keywords": [
@@ -16,6 +16,7 @@
   "main": "./index.js",
   "exports": {
     ".": "./index.js",
+    "./read-tool": "./read-tool.js",
     "./client": "./client.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json",
@@ -24,6 +25,7 @@
   },
   "files": [
     "index.js",
+    "read-tool.js",
     "client.js",
     "lib/",
     "cordis.patch.yml",

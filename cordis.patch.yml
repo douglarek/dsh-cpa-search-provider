@@ -15,3 +15,11 @@
         searchTimeoutMs: 60000
         fetchTimeoutMs: 30000
         readFallback: true
+    - id: web-read-cpa
+      name: "@douglarek/dsh-cpa-search-provider/read-tool"
+      config:
+        defaultLimit: 6000
+        maxLimit: 20000
+        minLimit: 500
+        cacheTtlMs: 600000
+        cacheMaxPages: 16

@@ -3,12 +3,12 @@
 A CPA Responses web search and fetch provider for DeepSeek Harness.
 
 - `cpa-search` calls an OpenAI-compatible `/responses` endpoint with `web_search_preview` and returns the model answer plus grounded sources.
-- `cpa-fetch` fetches static pages directly over HTTP(S); when the response has no useful body, or the page is JavaScript/login-walled, it falls back to model-mediated reading.
 - `cpa-fetch` fetches static pages directly over HTTP(S); a verification interstitial, an empty body, or a read failure moves on to the DSH desktop client's built-in browser (an isolated `<webview>` guest), then to model-mediated reading.
+- `web_read` reads long pages as Markdown one bounded section at a time: the first call caches the converted page, later calls return a section or a character window, so a long page never lands in the context at once.
 - Ships a client half (`client.js`) that only activates in the DSH desktop app; without it the provider degrades to the HTTP and model paths.
-- No DuckDuckGo, Python, MCP, uvx, or npm runtime dependencies. Node.js built-ins only.
+- No npm runtime dependencies: the providers use Node.js built-ins, and `web_read` imports only the harness-provided `@deepseek-ai/dsh-tools`.
 
-The bundle registers two providers; it does **not** bundle an endpoint, a credential, or a provider selection.
+The bundle registers two providers and one tool; it does **not** bundle an endpoint, a credential, or a provider selection.
 
 ## Install
 
@@ -81,7 +81,29 @@ The provider is unavailable until both `endpoint` and `apiKey` are configured. T
 
 `cpa-fetch` first performs a direct `fetch()` with a desktop Windows Chrome User-Agent, follows redirects, and decodes the response. That UA is not decoration: `mp.weixin.qq.com` answers a Linux desktop UA with its verification interstitial and serves the article to a Windows one. HTML then loses comments and `script`/`style`/`noscript`/`template`/`svg`/`canvas`/`iframe`/`object`/`embed` subtrees, and inline `visibility: hidden` declarations are removed because article pages ship the body hidden and reveal it from JavaScript; without those steps the size caps and the HTML-to-markdown renderer would both discard the article. If the body is empty or effectively unreadable, it calls the model with the page URL and a “read this page” prompt, then returns the extracted text as a successful fetch result.
 
-## Limitations
+## Reading long pages (`web_read`)
+
+`web_read` splits a fetched page into sections and returns only the window you ask for:
+
+| Call | Returns |
+| --- | --- |
+| `web_read(url)` | Title, size, and the section outline |
+| `web_read(url, section=2)` | That section, up to `defaultLimit` characters |
+| `web_read(url, section=2, offset=1200)` | The rest of a section |
+| `web_read(url, offset=4000, limit=800)` | An arbitrary character window |
+
+The page is fetched, converted, and cached once per URL (`cacheTtlMs`, `cacheMaxPages`), so reading a long article in sections costs one request. Sections come from Markdown headings; a page without headings is cut into `defaultLimit`-sized parts at paragraph boundaries, so it still has an outline. The conversion keeps headings, paragraphs, lists, links, code, and tables, and drops images, media, and scripts.
+
+The tool is registered by the `web-read-cpa` row of this bundle's `cordis.patch.yml`:
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `defaultLimit` | `6000` | Characters returned per call when `limit` is omitted |
+| `maxLimit` | `20000` | Largest accepted `limit` |
+| `minLimit` | `500` | Smallest accepted `limit` |
+| `cacheTtlMs` | `600000` | How long a fetched page stays cached |
+| `cacheMaxPages` | `16` | Maximum cached pages |
+
 ## Built-in browser fallback
 
 The provider runs in a plain Node child process of the desktop shell and cannot reach its Electron objects, so the render travels through the app's own renderer instead: the client half long-polls `/api/cpa-fetch/browser/task`, opens `window.dshDesktop.browser.acquire("cpa-fetch")`, attaches a hidden `<webview>` (offscreen, 1280x900) in that lease's partition, navigates, reads the DOM with `executeJavaScript`, and posts the text back to `/api/cpa-fetch/browser/result`.
