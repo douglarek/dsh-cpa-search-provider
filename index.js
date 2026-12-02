@@ -6,8 +6,8 @@
  *
  *   - cpa-search: POST /responses with `web_search_preview`, returning the
  *     model's answer plus its grounded sources.
- *   - cpa-fetch: direct HTTP(S) fetch for static pages, with a model-grounded
- *     `web_read` fallback for JavaScript/login-walled pages.
+ *   - cpa-fetch: direct HTTP(S) fetch that converts pages to Markdown, with
+ *     manual same-site redirects, size budgets, and a short TTL cache.
  *
  * It is a direct port of the native-search-mcp search/fetch/read flow, but
  * runs as a normal `ctx.web` search/fetch provider. Runtime dependencies:
@@ -15,13 +15,14 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { BrowserBridge } from "./lib/browser-bridge.js";
+import { mkdir, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
 import {
-  htmlToMarkdown,
-  readHintParagraph,
-  revealScriptHiddenContent,
-  stripNonContentHtml,
 } from "./lib/html-to-markdown.js";
+import { htmlToMarkdown } from "./lib/html-to-markdown.js";
+import { FetchCache } from "./lib/fetch-cache.js";
+import { stripBase64DataUris } from "./lib/sanitize.js";
 
 const DEFAULTS = {
   endpoint: "",
@@ -31,22 +32,14 @@ const DEFAULTS = {
   searchProviderId: "cpa-search",
   fetchProviderId: "cpa-fetch",
   searchTimeoutMs: 60_000,
-  fetchTimeoutMs: 30_000,
-  maxChars: 200_000,
-  maxBytes: 5_000_000,
-  readHintChars: 10_000,
-  readFallback: true,
+  fetchTimeoutMs: 60_000,
+  maxChars: 100_000,
+  maxBytes: 10_000_000,
+  contextWindowTokens: 200_000,
+  fetchCacheTtlMs: 900_000,
+  fetchCacheMaxEntries: 128,
 };
 
-/**
- * Browser-shaped User-Agent for direct requests. The platform token is not
- * decorative: mp.weixin.qq.com answers a Linux desktop UA with its
- * `wappoc_appmsgcaptcha` interstitial and the article itself to a Windows
- * one, so a "Linux" UA turns every WeChat link into a fallback render.
- */
-const BROWSER_USER_AGENT =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-  "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
 
 class CpaWebError extends Error {
   constructor(message, code = "WEB_PROVIDER_ERROR", options) {
@@ -91,13 +84,24 @@ export function normalizeConfig(input = {}) {
     ),
     maxChars: clampInt(config.maxChars, DEFAULTS.maxChars, 1_000, 500_000),
     maxBytes: clampInt(config.maxBytes, DEFAULTS.maxBytes, 1_024, 10_000_000),
-    readHintChars: clampInt(
-      config.readHintChars,
-      DEFAULTS.readHintChars,
-      0,
-      1_000_000,
+    contextWindowTokens: clampInt(
+      config.contextWindowTokens,
+      DEFAULTS.contextWindowTokens,
+      8_000,
+      10_000_000,
     ),
-    readFallback: config.readFallback !== false,
+    fetchCacheTtlMs: clampInt(
+      config.fetchCacheTtlMs,
+      DEFAULTS.fetchCacheTtlMs,
+      0,
+      3_600_000,
+    ),
+    fetchCacheMaxEntries: clampInt(
+      config.fetchCacheMaxEntries,
+      DEFAULTS.fetchCacheMaxEntries,
+      1,
+      512,
+    ),
   };
 }
 
@@ -170,19 +174,6 @@ function withTimeout(parent, timeoutMs) {
 
 function clip(value, max) {
   return value.length > max ? `${value.slice(0, max)}…` : value;
-}
-
-function httpUrl(raw) {
-  let parsed;
-  try {
-    parsed = new URL(String(raw));
-  } catch {
-    throw new CpaWebError(`Invalid URL: ${raw}`);
-  }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new CpaWebError(`Only http(s) URLs are supported: ${raw}`);
-  }
-  return parsed.toString();
 }
 
 function responseSources(item, add) {
@@ -290,33 +281,6 @@ async function postResponses(config, resolver, prompt, signal, timeoutMs) {
   }
 }
 
-function looksEmptyHtml(content) {
-  const visible = stripNonContentHtml(content)
-    .replace(/<[^>]+>/g, " ")
-    .replace(/&[a-z0-9#]+;/gi, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-  return visible.length < 40;
-}
-
-function blockedPageReason(url, html) {
-  if (/wappoc_appmsgcaptcha/i.test(url)) return "WeChat verification";
-  if (/secitptpage\/template\/verify/i.test(html)) return "WeChat verification";
-  if (html.includes("环境异常") && /(完成验证|验证后即可继续访问)/.test(html)) {
-    return "WeChat verification";
-  }
-  if (/(challenge-platform|cf-chl-|_cf_chl_opt)/.test(html) && /(Just a moment|Verify you are human|Enable JavaScript and cookies)/i.test(html)) {
-    return "Cloudflare challenge";
-  }
-  if (/Attention Required! \| Cloudflare/i.test(html)) return "Cloudflare block";
-  return "";
-}
-
-function modelRefusal(text) {
-  if (text.length > 240) return false;
-  return /(can['’]?t|cannot|couldn['’]?t|unable to|not able to)\s+(access|read|retrieve|open)|无法(访问|读取|提取|获取)|不能访问|访问不了/i.test(text);
-}
-
 export class CpaSearchProvider {
   constructor(id, config, resolver) {
     this.id = id;
@@ -360,17 +324,184 @@ export class CpaSearchProvider {
   }
 }
 
+const MAX_URL_LENGTH = 2_000;
+const MAX_REDIRECTS = 10;
+const INLINE_CONTEXT_PERCENT = 0.03;
+const CHARS_PER_TOKEN = 4;
+const MEDIA_DIR = "dsh-cpa-fetch";
+const REDIRECT_STATUS = new Set([301, 302, 303, 307, 308]);
+
+const REQUEST_HEADERS = {
+  "User-Agent": "Mozilla/5.0 (compatible; dsh-agent/1.0)",
+  Accept:
+    "text/markdown,text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+  "Accept-Language": "en-US,en;q=0.9",
+};
+
+function validateUrl(raw) {
+  const value = String(raw ?? "").trim();
+  if (value.length > MAX_URL_LENGTH) {
+    throw new CpaWebError(
+      "URL is longer than " + MAX_URL_LENGTH + " characters.",
+      "WEB_URL_TOO_LONG",
+    );
+  }
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new CpaWebError("Invalid URL: " + String(raw), "WEB_INVALID_URL");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new CpaWebError(
+      "Only http(s) URLs are supported: " + String(raw),
+      "WEB_UNSUPPORTED_SCHEME",
+    );
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    throw new CpaWebError(
+      "URLs with embedded credentials are rejected: " + String(raw),
+      "WEB_CREDENTIALS_IN_URL",
+    );
+  }
+  return parsed;
+}
+
+function isLocalHost(hostname) {
+  return (
+    hostname === "localhost" ||
+    hostname === "127.0.0.1" ||
+    hostname === "::1" ||
+    hostname === "[::1]"
+  );
+}
+
+function upgradeToHttps(url) {
+  if (url.protocol !== "http:" || isLocalHost(url.hostname)) return url;
+  const upgraded = new URL(url.toString());
+  upgraded.protocol = "https:";
+  return upgraded;
+}
+
+function sameSite(a, b) {
+  const host = (url) => url.hostname.toLowerCase().replace(/\.$/, "");
+  const left = host(a);
+  const right = host(b);
+  return (
+    left === right || left.endsWith("." + right) || right.endsWith("." + left)
+  );
+}
+
+function isHtmlType(contentType) {
+  return (
+    contentType.includes("text/html") ||
+    contentType.includes("application/xhtml+xml")
+  );
+}
+
+function isTextType(contentType) {
+  return (
+    contentType === "" ||
+    contentType.startsWith("text/") ||
+    contentType.includes("json") ||
+    contentType.includes("xml") ||
+    contentType.includes("javascript") ||
+    contentType.includes("application/x-yaml")
+  );
+}
+
+function isPdfType(contentType) {
+  return contentType.includes("application/pdf");
+}
+
+function isImageType(contentType) {
+  return contentType.startsWith("image/");
+}
+
+function isVideoType(contentType) {
+  return contentType.startsWith("video/");
+}
+
+function isBinaryType(contentType) {
+  if (contentType === "") return false;
+  if (isTextType(contentType)) return false;
+  return (
+    contentType.startsWith("application/") ||
+    contentType.startsWith("font/") ||
+    contentType.startsWith("audio/") ||
+    contentType.startsWith("multipart/")
+  );
+}
+
+function mediaMatches(contentType, body) {
+  const head = Buffer.from(body.subarray(0, 12));
+  if (isPdfType(contentType)) return head.subarray(0, 5).toString("latin1") === "%PDF-";
+  if (contentType.includes("image/png")) return head[0] === 0x89 && head[1] === 0x50;
+  if (contentType.includes("image/jpeg")) return head[0] === 0xff && head[1] === 0xd8;
+  if (contentType.includes("image/gif")) return head.subarray(0, 3).toString("latin1") === "GIF";
+  if (contentType.includes("image/webp")) return head.subarray(8, 12).toString("latin1") === "WEBP";
+  return true;
+}
+
+function mediaExtension(contentType) {
+  if (isPdfType(contentType)) return ".pdf";
+  if (contentType.includes("image/png")) return ".png";
+  if (contentType.includes("image/jpeg")) return ".jpg";
+  if (contentType.includes("image/gif")) return ".gif";
+  if (contentType.includes("image/webp")) return ".webp";
+  if (contentType.includes("image/svg")) return ".svg";
+  if (contentType.includes("video/mp4")) return ".mp4";
+  if (contentType.includes("video/webm")) return ".webm";
+  if (contentType.includes("video/quicktime")) return ".mov";
+  return ".bin";
+}
+
+async function saveMedia(body, contentType, finalUrl) {
+  const directory = join(tmpdir(), MEDIA_DIR);
+  await mkdir(directory, { recursive: true });
+  const parsed = new URL(finalUrl);
+  const stem = (basename(parsed.pathname) || "download").replace(/[^\w.-]+/g, "_");
+  const name = Date.now().toString(36) + "-" + stem + mediaExtension(contentType);
+  const path = join(directory, name);
+  await writeFile(path, body);
+  return path;
+}
+
+const BOILERPLATE_PATTERNS = [
+  /<nav\b[^>]*>[\s\S]*?<\/nav>/gi,
+  /<header\b[^>]*>[\s\S]*?<\/header>/gi,
+  /<footer\b[^>]*>[\s\S]*?<\/footer>/gi,
+  /<[a-z][\w-]*\b[^>]*\b(?:class|id)="[^"]*(?:cookie|sidebar|advert|breadcrumb)[^"]*"[^>]*>[\s\S]*?<\/[a-z][\w-]*>/gi,
+];
+
+function stripBoilerplate(html) {
+  let cleaned = html;
+  for (const pattern of BOILERPLATE_PATTERNS) {
+    cleaned = cleaned.replace(pattern, " ");
+  }
+  return cleaned;
+}
+
+function inlineBudget(config) {
+  const fromContext = Math.floor(
+    config.contextWindowTokens * CHARS_PER_TOKEN * INLINE_CONTEXT_PERCENT,
+  );
+  return Math.min(fromContext, config.maxChars);
+}
 export class CpaFetchProvider {
-  constructor(id, config, resolver, browser) {
+  constructor(id, config, resolver) {
     this.id = id;
     this.config = config;
     this.resolver = resolver;
-    this.browser = browser;
     this.title = "CPA Fetch";
     this.description = {
-      en: "Fetches static pages directly over HTTP(S), then falls back to model-mediated reading for empty, JavaScript, or login-walled pages.",
-      zh: "直接通过 HTTP(S) 抓取静态页面；空正文、JavaScript 或登录墙页面回退到模型代读。",
+      en: "Fetches a URL over HTTP(S) and returns its content as Markdown, with the redirect policy, size limits, and caching of the reference implementation.",
+      zh: "通过 HTTP(S) 抓取 URL 并返回 Markdown；重定向策略、大小限制与缓存与参考实现一致。",
     };
+    this.cache = new FetchCache({
+      ttlMs: config.fetchCacheTtlMs,
+      maxEntries: config.fetchCacheMaxEntries,
+    });
   }
 
   available() {
@@ -381,284 +512,185 @@ export class CpaFetchProvider {
     return this.available();
   }
 
+  /**
+   * @param request - the provider request, carrying one URL.
+   * @param signal - caller cancellation.
+   * @returns markdown, or a pointer to saved media, for the fetched page.
+   */
   async fetch(request, signal) {
-    const target = httpUrl(request?.url);
-    let direct;
-    let directError;
-    try {
-      direct = await this.fetchDirect(target, signal);
-    } catch (error) {
-      directError = error;
-    }
+    const target = upgradeToHttps(validateUrl(request?.url));
+    const key = target.toString();
 
-    const blocked = direct ? blockedPageReason(direct.url, direct.body.kind === "html" ? direct.body.content : "") : "";
-    const empty = direct ? (direct.body.kind === "html" ? looksEmptyHtml(direct.body.content) : !direct.body.content.trim()) : true;
-    if (direct !== undefined && blocked === "" && !empty) return direct;
+    const cached = this.cache.get(key);
+    if (cached !== undefined) return cached;
 
-    let failure = directError;
-    if (failure === undefined) {
-      failure = new CpaWebError(
-        `${target} returned no usable body${blocked ? ` (${blocked})` : ""}.`,
-        blocked ? "WEB_BLOCKED_INTERSTITIAL" : "WEB_EMPTY_BODY",
-      );
-    }
-
-    if (this.browser?.connected) {
-      try {
-        return this.textResult(await this.browser.render(target, { signal }), target);
-      } catch (error) {
-        failure =
-          error instanceof CpaWebError
-            ? error
-            : new CpaWebError(
-                String(error?.message ?? error),
-                error?.code ?? "WEB_BROWSER_FAILED",
-                { cause: error },
-              );
-      }
-    }
-
-    if (this.config.readFallback) return await this.readViaModel(target, signal, failure);
-    throw failure;
-  }
-
-  textResult(rendered, target) {
-    const content =
-      rendered.title && !rendered.text.startsWith(rendered.title)
-        ? `${rendered.title}\n\n${rendered.text}`
-        : rendered.text;
-    return {
-      url: rendered.url || target,
-      statusCode: 200,
-      body: {
-        kind: "text",
-        content: content.length > this.config.maxChars ? content.slice(0, this.config.maxChars) : content,
-      },
-      truncated: content.length > this.config.maxChars,
-    };
-  }
-
-  async fetchDirect(target, signal) {
     const timeout = withTimeout(signal, this.config.fetchTimeoutMs);
+    let fetched;
     try {
-      const response = await fetch(target, {
-        redirect: "follow",
-        headers: {
-          "User-Agent": BROWSER_USER_AGENT,
-          Accept:
-            "text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.8",
-          "Accept-Language": "en-US,en;q=0.9,zh-CN;q=0.8",
-          "Accept-Encoding": "identity",
-        },
-        signal: timeout.signal,
-      });
-
-      const bytes = new Uint8Array(await response.arrayBuffer());
-      const truncatedByBytes = bytes.byteLength > this.config.maxBytes;
-      const capped = bytes.slice(0, this.config.maxBytes);
-      const contentType = (
-        response.headers.get("content-type") ?? ""
-      ).toLowerCase();
-      const charset =
-        /charset\s*=\s*"?([^";]+)/i.exec(contentType)?.[1]?.trim() || "utf-8";
-      let text;
-      try {
-        text = new TextDecoder(charset, { fatal: false }).decode(capped);
-      } catch {
-        text = new TextDecoder("utf-8", { fatal: false }).decode(capped);
-      }
-
-      const isHtml =
-        contentType.includes("text/html") ||
-        contentType.includes("application/xhtml+xml") ||
-        (!contentType && /^\s*</.test(text));
-      const isText =
-        contentType.startsWith("text/") ||
-        contentType.includes("json") ||
-        contentType.includes("xml") ||
-        contentType.includes("javascript") ||
-        !contentType;
-
-      let body;
-      let truncatedByChars = false;
-      if (isHtml) {
-        const cleaned = revealScriptHiddenContent(stripNonContentHtml(text));
-        truncatedByChars = cleaned.length > this.config.maxChars;
-        body = {
-          kind: "html",
-          content: truncatedByChars
-            ? cleaned.slice(0, this.config.maxChars)
-            : cleaned,
-        };
-      } else if (isText) {
-        truncatedByChars = text.length > this.config.maxChars;
-        body = {
-          kind: "text",
-          content: truncatedByChars
-            ? text.slice(0, this.config.maxChars)
-            : text,
-        };
-      } else {
-        throw new CpaWebError(
-          `Unsupported content type "${contentType}" for ${target}.`,
-          "WEB_UNSUPPORTED_CONTENT_TYPE",
-        );
-      }
-
-      const finalUrl = response.url || target;
-      if (body.kind === "html") {
-        const hint = this.readHint(finalUrl, body.content);
-        if (hint !== "") {
-          const bodyTag = /<body\b[^>]*>/i.exec(body.content);
-          const at = bodyTag === null ? 0 : bodyTag.index + bodyTag[0].length;
-          body.content =
-            body.content.slice(0, at) + hint + body.content.slice(at);
-        }
-      }
-      return {
-        url: finalUrl,
-        statusCode: response.status,
-        body,
-        truncated: truncatedByBytes || truncatedByChars,
-      };
-    } catch (error) {
-      if (error instanceof CpaWebError) throw error;
-      throw new CpaWebError(
-        `Fetch failed for ${target}: ${error?.message ?? String(error)}`,
-        "WEB_PROVIDER_ERROR",
-        { cause: error },
-      );
+      fetched = await this.fetchWithRedirects(target, timeout.signal);
     } finally {
       timeout.dispose();
     }
+
+    if (fetched.redirect !== undefined) {
+      return {
+        url: key,
+        statusCode: 302,
+        body: { kind: "text", content: fetched.redirect },
+        truncated: false,
+      };
+    }
+
+    const { body, contentType, finalUrl, statusCode } = fetched;
+    const payload = await this.toPayload(body, contentType, finalUrl);
+    const result = {
+      url: finalUrl,
+      statusCode,
+      body: { kind: "text", content: payload.content },
+      truncated: payload.truncated,
+    };
+    this.cache.set(key, result);
+    return result;
   }
 
   /**
-   * The one-line hint that points a whole-page reader at `web_read`, or an
-   * empty string when the page is short, blocked, or the hint is disabled.
-   * Long Markdown is the trigger, not long markup: article pages carry most of
-   * their bytes in scripts that never reach the reader.
-   * @param url - final URL of the page.
-   * @param html - the sanitized page body.
-   * @returns the marked HTML paragraph, or "".
+   * Follow redirects by hand: same-site hops are followed, a hop that leaves
+   * the site is reported back instead of chased, so a link shortener cannot
+   * move a fetch somewhere the caller never named.
+   * @param target - validated, https-upgraded URL.
+   * @param signal - request cancellation.
    */
-  readHint(url, html) {
-    const threshold = this.config.readHintChars;
-    if (threshold <= 0 || html.length <= threshold) return "";
-    if (blockedPageReason(url, html) !== "") return "";
-    const markdown = htmlToMarkdown(html);
-    if (markdown.length <= threshold) return "";
-    return readHintParagraph(
-      "This page is long (" + markdown.length + " characters of text). To " +
-        "read it in sections without loading all of it at once, call " +
-        "<code>web_read</code> with the same URL; it returns an outline first.",
+  async fetchWithRedirects(target, signal) {
+    let current = target;
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+      const response = await fetch(current, {
+        redirect: "manual",
+        headers: REQUEST_HEADERS,
+        signal,
+      });
+      const location = response.headers.get("location");
+      if (!REDIRECT_STATUS.has(response.status) || location === null) {
+        const body = new Uint8Array(await response.arrayBuffer());
+        if (body.byteLength > this.config.maxBytes) {
+          throw new CpaWebError(
+            "Response is larger than " + this.config.maxBytes + " bytes.",
+            "WEB_RESPONSE_TOO_LARGE",
+          );
+        }
+        return {
+          body,
+          contentType: (response.headers.get("content-type") ?? "").toLowerCase(),
+          finalUrl: current.toString(),
+          statusCode: response.status,
+        };
+      }
+
+      let next;
+      try {
+        next = new URL(location, current);
+      } catch {
+        throw new CpaWebError(
+          target + " returned an unparseable Location header.",
+          "WEB_INVALID_REDIRECT",
+        );
+      }
+      try {
+        await response.body?.cancel();
+      } catch {}
+      if (!sameSite(current, next)) {
+        return {
+          redirect:
+            "Cross-site redirect: " + current.hostname + " sends this URL to " +
+            next.toString() + ". Fetch that URL directly if you need it.",
+        };
+      }
+      current = upgradeToHttps(next);
+    }
+    throw new CpaWebError(
+      target + " exceeded " + MAX_REDIRECTS + " redirects.",
+      "WEB_TOO_MANY_REDIRECTS",
     );
   }
 
-  async readViaModel(target, signal, cause) {
-    const prompt =
-      "Read the web page at the URL below and return its main text content. " +
-      "For a social post, return the post text verbatim and include any quoted " +
-      "post or thread. Do not merely search for the URL or its ID; use the page " +
-      "content. Keep the original language. If the page cannot be accessed, say " +
-      `so explicitly.\n\nURL: ${target}`;
-    try {
-      const data = await postResponses(
-        this.config,
-        this.resolver,
-        prompt,
-        signal,
-        this.config.fetchTimeoutMs,
-      );
-      const { text } = extractOutput(data);
-      if (!text) {
+  /**
+   * Turn raw bytes into the string the model sees.
+   * @param body - response bytes.
+   * @param contentType - lowercased Content-Type.
+   * @param finalUrl - URL the bytes came from.
+   */
+  async toPayload(body, contentType, finalUrl) {
+    const charset = /charset\s*=\s*"?([^";]+)/i.exec(contentType)?.[1]?.trim() || "utf-8";
+    const decode = () => {
+      try {
+        return new TextDecoder(charset, { fatal: false }).decode(body);
+      } catch {
+        return new TextDecoder("utf-8", { fatal: false }).decode(body);
+      }
+    };
+
+    if (isPdfType(contentType) || isImageType(contentType) || isVideoType(contentType)) {
+      if (!mediaMatches(contentType, body)) {
         throw new CpaWebError(
-          `CPA read returned no text for ${target}.`,
-          "WEB_PROVIDER_ERROR",
-          cause ? { cause } : undefined,
+          "The body of " + finalUrl + " is not " + contentType + ".",
+          "WEB_CONTENT_TYPE_MISMATCH",
         );
       }
-      if (modelRefusal(text)) {
-        throw new CpaWebError(
-          `CPA read could not reach ${target}: ${text.slice(0, 120)}`,
-          "WEB_BLOCKED_INTERSTITIAL",
-          cause ? { cause } : undefined,
-        );
-      }
+      const path = await saveMedia(body, contentType, finalUrl);
       return {
-        url: target,
-        statusCode: 200,
-        body: {
-          kind: "text",
-          content:
-            text.length > this.config.maxChars
-              ? text.slice(0, this.config.maxChars)
-              : text,
-        },
-        truncated: text.length > this.config.maxChars,
+        content:
+          "Saved " + (contentType.split(";")[0] || "binary") + " (" + body.byteLength + " bytes) to " + path +
+          ". Read it with the file read tool.",
+        truncated: false,
       };
-    } catch (error) {
-      if (error instanceof CpaWebError) throw error;
+    }
+
+    if (isBinaryType(contentType)) {
       throw new CpaWebError(
-        `CPA read failed for ${target}: ${error?.message ?? String(error)}`,
-        "WEB_PROVIDER_ERROR",
-        { cause: error },
+        "Unsupported content type \"" + contentType + "\" for " + finalUrl + ".",
+        "WEB_UNSUPPORTED_CONTENT_TYPE",
       );
     }
+
+    let text;
+    if (isHtmlType(contentType)) {
+      text = htmlToMarkdown(stripBoilerplate(decode()));
+    } else if (isTextType(contentType)) {
+      text = decode();
+    } else {
+      throw new CpaWebError(
+        "Unsupported content type \"" + contentType + "\" for " + finalUrl + ".",
+        "WEB_UNSUPPORTED_CONTENT_TYPE",
+      );
+    }
+
+    const stripped = stripBase64DataUris(text).trim();
+    const budget = inlineBudget(this.config);
+    if (stripped.length > budget) {
+      return {
+        content:
+          stripped.slice(0, budget) +
+          "\n\n[web_fetch content truncated: showing first " + budget +
+          " of " + stripped.length + " chars]",
+        truncated: true,
+      };
+    }
+    return { content: stripped, truncated: false };
   }
 }
 
 export const name = "@douglarek/dsh-cpa-search-provider";
-export const inject = ["web", "connection"];
+export const inject = ["web"];
 
 export function apply(ctx, input) {
   const config = normalizeConfig(input);
   const resolver = new ApiKeyResolver(config.apiKey);
-
-  const browser = new BrowserBridge();
-
-  ctx.effect(() => {
-    const disposeTask = ctx.connection.fetch.register({
-      path: "/api/cpa-fetch/browser/task",
-      methods: ["GET"],
-      requestBody: "buffered",
-      fetch: async (request) => {
-        const wait = Number(new URL(request.url).searchParams.get("wait") ?? 0);
-        const task = await browser.take(
-          Number.isFinite(wait) ? Math.min(wait, 30_000) : 0,
-          request.signal,
-        );
-        return task === null ? new Response(null, { status: 204 }) : Response.json(task);
-      },
-    });
-    const disposeResult = ctx.connection.fetch.register({
-      path: "/api/cpa-fetch/browser/result",
-      methods: ["POST"],
-      requestBody: "buffered",
-      fetch: async (request) => {
-        let body = null;
-        try {
-          body = await request.json();
-        } catch {
-          return Response.json({ ok: false }, { status: 400 });
-        }
-        const settled = browser.settle(body);
-        return Response.json({ ok: settled }, { status: settled ? 200 : 409 });
-      },
-    });
-    return () => {
-      disposeResult();
-      disposeTask();
-      browser.dispose();
-    };
-  }, `${name}: browser bridge`);
 
   ctx.effect(() => {
     const disposeSearch = ctx.web.registerSearchProvider(
       new CpaSearchProvider(config.searchProviderId, config, resolver),
     );
     const disposeFetch = ctx.web.registerFetchProvider(
-      new CpaFetchProvider(config.fetchProviderId, config, resolver, browser),
+      new CpaFetchProvider(config.fetchProviderId, config, resolver),
     );
     return () => {
       disposeFetch();

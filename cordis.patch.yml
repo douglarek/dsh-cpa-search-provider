@@ -14,8 +14,8 @@
         fetchProviderId: cpa-fetch
         searchTimeoutMs: 60000
         fetchTimeoutMs: 30000
-        readHintChars: 10000
-        readFallback: true
+        fetchCacheTtlMs: 900000
+        fetchCacheMaxEntries: 128
     - id: web-read-cpa
       name: "@douglarek/dsh-cpa-search-provider/read-tool"
       config:

@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "CPA 搜索提供方",
-    "description": "通过 OpenAI 兼容的 Responses 接口搜索和抓取网页。普通页面直接抓取；JavaScript 或登录墙页面回退到模型代读。endpoint 和 API key 请在私有 profile patch 中配置。"
+    "description": "通过 OpenAI 兼容的 Responses 接口搜索网页，并通过 HTTP(S) 抓取页面转成 Markdown：同站重定向、字节与字符预算、短 TTL 缓存。endpoint 和 API key 请在私有 profile patch 中配置。"
   }
 }

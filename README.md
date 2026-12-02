@@ -3,10 +3,9 @@
 A CPA Responses web search and fetch provider for DeepSeek Harness.
 
 - `cpa-search` calls an OpenAI-compatible `/responses` endpoint with `web_search_preview` and returns the model answer plus grounded sources.
-- `cpa-fetch` fetches static pages directly over HTTP(S); a verification interstitial, an empty body, or a read failure moves on to the DSH desktop client's built-in browser (an isolated `<webview>` guest), then to model-mediated reading.
-- `web_read` reads long pages as Markdown one bounded section at a time: the first call caches the converted page, later calls return a section or a character window, so a long page never lands in the context at once.
-- Ships a client half (`client.js`) that only activates in the DSH desktop app; without it the provider degrades to the HTTP and model paths.
-- No npm runtime dependencies: the providers use Node.js built-ins, and `web_read` imports only the harness-provided `@deepseek-ai/dsh-tools`.
+- `cpa-fetch` fetches a URL over HTTP(S) and returns **Markdown**: HTML is cleaned and converted, redirects are followed only within the same site, and responses are bounded by byte and character budgets.
+- `web_read` reads long pages one bounded section at a time: the first call caches the converted page, later calls return a section or a character window.
+- No npm runtime dependencies: Node.js built-ins only, plus the harness-provided `@deepseek-ai/dsh-tools` for `web_read`.
 
 The bundle registers two providers and one tool; it does **not** bundle an endpoint, a credential, or a provider selection.
 
@@ -45,8 +44,7 @@ Add this to your private `cordis.patch.yml` (replace the placeholders locally; d
     searchProviderId: cpa-search
     fetchProviderId: cpa-fetch
     searchTimeoutMs: 60000
-    fetchTimeoutMs: 30000
-    readFallback: true
+    fetchTimeoutMs: 60000
 ```
 
 To pin the built-in web tools to this provider:
@@ -62,17 +60,18 @@ To pin the built-in web tools to this provider:
 | Field | Default | Description |
 | --- | --- | --- |
 | `endpoint` | *(required)* | OpenAI-compatible Responses API root |
-| `model` | `gpt-6-luna` | Model used for search and model-mediated reading |
+| `model` | `gpt-6-luna` | Model used for search |
 | `reasoningEffort` | `low` | Responses API reasoning effort; empty omits the field |
 | `apiKey` | *(required)* | Literal key, `$ENV`, or `!command` resolved lazily |
 | `searchProviderId` | `cpa-search` | Search provider id registered with `ctx.web` |
 | `fetchProviderId` | `cpa-fetch` | Fetch provider id registered with `ctx.web` |
 | `searchTimeoutMs` | `60000` | Search timeout |
-| `fetchTimeoutMs` | `30000` | Fetch/model-read timeout |
-| `maxChars` | `200000` | Character cap for returned content |
-| `maxBytes` | `5000000` | Byte cap for fetched responses |
-| `readHintChars` | `10000` | Converted-page size above which `web_fetch` adds a `web_read` hint; `0` disables it |
-| `readFallback` | `true` | Fall back to model reading when direct fetch fails or returns no useful body |
+| `fetchTimeoutMs` | `60000` | Timeout for one fetch, including redirects |
+| `maxChars` | `100000` | Largest Markdown body returned inline |
+| `maxBytes` | `10000000` | Largest response body accepted |
+| `contextWindowTokens` | `200000` | Model window used to derive the inline budget (3% of it) |
+| `fetchCacheTtlMs` | `900000` | How long a completed fetch stays cached; `0` disables the cache |
+| `fetchCacheMaxEntries` | `128` | Maximum cached fetches |
 
 The provider is unavailable until both `endpoint` and `apiKey` are configured. The `!` command in `apiKey` is executed lazily on the first request; `available()` never starts a subprocess.
 
@@ -80,7 +79,28 @@ The provider is unavailable until both `endpoint` and `apiKey` are configured. T
 
 `cpa-search` sends the query to `/responses` with `tools: [{ type: "web_search_preview" }]`. It extracts the final `message` text and any `web_search_call.action.sources` or citation annotations, then returns them through the DSH search-provider contract.
 
-`cpa-fetch` first performs a direct `fetch()` with a desktop Windows Chrome User-Agent, follows redirects, and decodes the response. That UA is not decoration: `mp.weixin.qq.com` answers a Linux desktop UA with its verification interstitial and serves the article to a Windows one. HTML then loses comments and `script`/`style`/`noscript`/`template`/`svg`/`canvas`/`iframe`/`object`/`embed` subtrees, and inline `visibility: hidden` declarations are removed because article pages ship the body hidden and reveal it from JavaScript; without those steps the size caps and the HTML-to-markdown renderer would both discard the article. If the body is empty or effectively unreadable, it calls the model with the page URL and a “read this page” prompt, then returns the extracted text as a successful fetch result. A page whose converted text exceeds `readHintChars` opens with a one-line hint pointing at `web_read`.
+`cpa-fetch` runs one request pipeline:
+
+1. **Validate.** `http(s)` only, at most 2000 characters, no embedded credentials; `http://` is upgraded to `https://` except for explicit loopback hosts.
+2. **Cache.** A completed fetch is answered from memory for `fetchCacheTtlMs`. Truncated bodies and error statuses are never cached.
+3. **Request.** `Accept` lists `text/markdown` first, so documentation sites that serve Markdown skip conversion entirely. The user agent is `Mozilla/5.0 (compatible; dsh-agent/1.0)`.
+4. **Redirect.** Followed by hand, up to 10 hops. A hop that leaves the site — different host, and neither a parent nor a child of it — is reported to the caller as `Cross-site redirect: <from> sends this URL to <to>` instead of being chased.
+5. **Dispatch.** `text/html` is cleaned (boilerplate `nav`/`header`/`footer` and cookie/sidebar/advert containers removed), converted to Markdown, and stripped of inline base64 data URIs. Other text types pass through. PDF, image, and video bodies are written to `<tmpdir>/dsh-cpa-fetch/` and reported as a path to read. Other binary types are rejected.
+6. **Bound.** The inline budget is the smaller of `maxChars` and 3% of `contextWindowTokens`; a longer body is cut and ends with `[web_fetch content truncated: showing first N of M chars]`.
+
+## Error codes
+
+| Code | Meaning |
+| --- | --- |
+| `WEB_INVALID_URL` | The URL does not parse |
+| `WEB_UNSUPPORTED_SCHEME` | Not `http`/`https` |
+| `WEB_URL_TOO_LONG` | Longer than 2000 characters |
+| `WEB_CREDENTIALS_IN_URL` | The URL embeds a username or password |
+| `WEB_INVALID_REDIRECT` | An unparseable `Location` header |
+| `WEB_TOO_MANY_REDIRECTS` | More than 10 hops |
+| `WEB_RESPONSE_TOO_LARGE` | Body exceeds `maxBytes` |
+| `WEB_CONTENT_TYPE_MISMATCH` | Media body does not match its declared type |
+| `WEB_UNSUPPORTED_CONTENT_TYPE` | A binary type the provider will not decode |
 
 ## Reading long pages (`web_read`)
 
@@ -107,20 +127,10 @@ The tool is registered by the `web-read-cpa` row of this bundle's `cordis.patch.
 
 `limit` is clamped to `minLimit`–`maxLimit`, so a smaller request still returns `minLimit` characters.
 
-## Built-in browser fallback
-
-The provider runs in a plain Node child process of the desktop shell and cannot reach its Electron objects, so the render travels through the app's own renderer instead: the client half long-polls `/api/cpa-fetch/browser/task`, opens `window.dshDesktop.browser.acquire("cpa-fetch")`, attaches a hidden `<webview>` (offscreen, 1280x900) in that lease's partition, navigates, reads the DOM with `executeJavaScript`, and posts the text back to `/api/cpa-fetch/browser/result`.
-
-- No system browser is spawned and no third-party renderer is contacted; the page renders in the app's own Chromium.
-- The guest uses its own partition (`dsh-sidebar-browser-<uuid>` keyed by the `cpa-fetch` workspace id), so the user's sidebar tabs and cookies are untouched.
-- Each job is one lease; the webview is removed and the lease released in `finally`, and the host aborts the job when the caller's signal aborts.
-- Only `http:`/`https:` navigation is possible (the shell's `allowedNavigation` rejects credentials and its own origin), and the job is rejected when the render lands on `/mp/wappoc_appmsgcaptcha`.
-- With no polling client (plain browser GUI, headless host), `fetch()` fails fast with `WEB_BLOCKED_INTERSTITIAL` instead of waiting.
-
 ## Limitations
 
 1. **Search is model-mediated.** Every `cpa-search` call is one model request. The answer may be summarized rather than a raw result list; sources depend on what the provider returns.
-2. **Fetch falls back to the model.** Static pages use a normal HTTP request; JS/login-walled pages may use the model-read fallback, which is another model request.
+2. **No browser, so no anti-bot path.** Verification interstitials, cookie walls, and client-rendered pages come back as whatever HTML the server sent; the provider does not run JavaScript.
 3. **Requires `/responses` + `web_search_preview` support.** Verify both when changing the endpoint or model.
 4. **Requires an API key.** Provide it through the private profile configuration; do not commit it.
 5. **Source coverage varies.** Some models return `web_search_call` entries without populated `action.sources`; the built-in tool can still show the answer, but there may be no citation URLs.
