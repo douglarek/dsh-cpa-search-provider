@@ -1,6 +1,6 @@
 {
   "name": "@douglarek/dsh-cpa-search-provider",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "CPA Responses web search and fetch provider for DeepSeek Harness, with zero npm runtime dependencies and sectioned page reading",
   "type": "module",
   "license": "MIT",
