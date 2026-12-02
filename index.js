@@ -15,7 +15,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import {
@@ -38,6 +38,8 @@ const DEFAULTS = {
   contextWindowTokens: 200_000,
   fetchCacheTtlMs: 900_000,
   fetchCacheMaxEntries: 128,
+  artifactTtlMs: 21_600_000,
+  artifactMaxFiles: 64,
 };
 
 
@@ -101,6 +103,18 @@ export function normalizeConfig(input = {}) {
       DEFAULTS.fetchCacheMaxEntries,
       1,
       512,
+    ),
+    artifactTtlMs: clampInt(
+      config.artifactTtlMs,
+      DEFAULTS.artifactTtlMs,
+      60_000,
+      604_800_000,
+    ),
+    artifactMaxFiles: clampInt(
+      config.artifactMaxFiles,
+      DEFAULTS.artifactMaxFiles,
+      1,
+      4_096,
     ),
   };
 }
@@ -456,7 +470,74 @@ function mediaExtension(contentType) {
   return ".bin";
 }
 
-async function saveMedia(body, contentType, finalUrl) {
+/**
+ * Keep the spill directory bounded: drop files past the TTL, then the oldest
+ * ones past the count cap. Runs before every write and once per process, so
+ * an artifact survives as long as a caller might still page through it and
+ * never accumulates without limit.
+ */
+async function pruneSpillDirectory(directory, ttlMs, maxFiles) {
+  let entries;
+  try {
+    entries = await readdir(directory, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  const kept = [];
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    const path = join(directory, entry.name);
+    try {
+      const info = await stat(path);
+      if (Date.now() - info.mtimeMs > ttlMs) {
+        await rm(path, { force: true });
+        continue;
+      }
+      kept.push({ path, mtime: info.mtimeMs });
+    } catch {}
+  }
+  kept.sort((left, right) => left.mtime - right.mtime);
+  while (kept.length > maxFiles) {
+    const drop = kept.shift();
+    try {
+      await rm(drop.path, { force: true });
+    } catch {}
+  }
+}
+
+async function saveArtifact(markdown, finalUrl, config) {
+  const directory = join(tmpdir(), MEDIA_DIR, "pages");
+  await mkdir(directory, { recursive: true });
+  const stem = (basename(new URL(finalUrl).pathname) || "page")
+    .replace(/[^\w.-]+/g, "_")
+    .slice(0, 60);
+  const path = join(directory, Date.now().toString(36) + "-" + stem + ".md");
+  await writeFile(path, markdown);
+  await pruneSpillDirectory(directory, config.artifactTtlMs, config.artifactMaxFiles);
+  return path;
+}
+
+/**
+ * Cut to the inline budget and point the caller at the saved copy: the
+ * generic read tool pages through it with offset and limit, so a long page
+ * never needs a bespoke reader.
+ */
+function withArtifactFooter(text, budget, path) {
+  let preview = budget;
+  let footer = "";
+  for (let pass = 0; pass < 3; pass += 1) {
+    footer =
+      "\n\n[web_fetch content truncated: showing first " + preview + " of " +
+      text.length + " chars. Full content saved to: " + path +
+      ". Use the read tool with offset and limit to read it in chunks.]";
+    const next = Math.max(0, budget - footer.length);
+    if (next === preview) break;
+    preview = next;
+  }
+  return text.slice(0, preview) + footer;
+}
+
+async function saveMedia(body, contentType, finalUrl, config) {
   const directory = join(tmpdir(), MEDIA_DIR);
   await mkdir(directory, { recursive: true });
   const parsed = new URL(finalUrl);
@@ -464,6 +545,7 @@ async function saveMedia(body, contentType, finalUrl) {
   const name = Date.now().toString(36) + "-" + stem + mediaExtension(contentType);
   const path = join(directory, name);
   await writeFile(path, body);
+  await pruneSpillDirectory(directory, config.artifactTtlMs, config.artifactMaxFiles);
   return path;
 }
 
@@ -502,6 +584,16 @@ export class CpaFetchProvider {
       ttlMs: config.fetchCacheTtlMs,
       maxEntries: config.fetchCacheMaxEntries,
     });
+    void pruneSpillDirectory(
+      join(tmpdir(), MEDIA_DIR),
+      config.artifactTtlMs,
+      config.artifactMaxFiles,
+    );
+    void pruneSpillDirectory(
+      join(tmpdir(), MEDIA_DIR, "pages"),
+      config.artifactTtlMs,
+      config.artifactMaxFiles,
+    );
   }
 
   available() {
@@ -635,7 +727,7 @@ export class CpaFetchProvider {
           "WEB_CONTENT_TYPE_MISMATCH",
         );
       }
-      const path = await saveMedia(body, contentType, finalUrl);
+      const path = await saveMedia(body, contentType, finalUrl, this.config);
       return {
         content:
           "Saved " + (contentType.split(";")[0] || "binary") + " (" + body.byteLength + " bytes) to " + path +
@@ -665,7 +757,13 @@ export class CpaFetchProvider {
 
     const stripped = stripBase64DataUris(text).trim();
     const budget = inlineBudget(this.config);
-    if (stripped.length > budget) {
+    if (stripped.length <= budget) {
+      return { content: stripped, truncated: false };
+    }
+    const savedAt = await saveArtifact(stripped, finalUrl, this.config).catch(
+      () => "",
+    );
+    if (savedAt === "") {
       return {
         content:
           stripped.slice(0, budget) +
@@ -674,7 +772,10 @@ export class CpaFetchProvider {
         truncated: true,
       };
     }
-    return { content: stripped, truncated: false };
+    return {
+      content: withArtifactFooter(stripped, budget, savedAt),
+      truncated: true,
+    };
   }
 }
 

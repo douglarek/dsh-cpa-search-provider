@@ -16,7 +16,6 @@
   "main": "./index.js",
   "exports": {
     ".": "./index.js",
-    "./read-tool": "./read-tool.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json",
     "./icon": "./icon.svg",
@@ -24,7 +23,6 @@
   },
   "files": [
     "index.js",
-    "read-tool.js",
     "lib/",
     "cordis.patch.yml",
     "icon.svg",

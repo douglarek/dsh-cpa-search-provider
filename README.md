@@ -4,10 +4,10 @@ A CPA Responses web search and fetch provider for DeepSeek Harness.
 
 - `cpa-search` calls an OpenAI-compatible `/responses` endpoint with `web_search_preview` and returns the model answer plus grounded sources.
 - `cpa-fetch` fetches a URL over HTTP(S) and returns **Markdown**: HTML is cleaned and converted, redirects are followed only within the same site, and responses are bounded by byte and character budgets.
-- `web_read` reads long pages one bounded section at a time: the first call caches the converted page, later calls return a section or a character window.
-- No npm runtime dependencies: Node.js built-ins only, plus the harness-provided `@deepseek-ai/dsh-tools` for `web_read`.
+- Long pages are bounded: when the Markdown exceeds the inline budget the full text is saved under `<tmpdir>/dsh-cpa-fetch/pages/` and the reply ends with a pointer the read tool can page through.
+- No npm runtime dependencies: Node.js built-ins only.
 
-The bundle registers two providers and one tool; it does **not** bundle an endpoint, a credential, or a provider selection.
+The bundle registers two providers; it does **not** bundle an endpoint, a credential, or a provider selection.
 
 ## Install
 
@@ -72,6 +72,8 @@ To pin the built-in web tools to this provider:
 | `contextWindowTokens` | `200000` | Model window used to derive the inline budget (3% of it) |
 | `fetchCacheTtlMs` | `900000` | How long a completed fetch stays cached; `0` disables the cache |
 | `fetchCacheMaxEntries` | `128` | Maximum cached fetches |
+| `artifactTtlMs` | `21600000` | How long a saved page or media file stays readable (6 hours) |
+| `artifactMaxFiles` | `64` | Maximum files kept per spill directory; the oldest go first |
 
 The provider is unavailable until both `endpoint` and `apiKey` are configured. The `!` command in `apiKey` is executed lazily on the first request; `available()` never starts a subprocess.
 
@@ -86,7 +88,9 @@ The provider is unavailable until both `endpoint` and `apiKey` are configured. T
 3. **Request.** `Accept` lists `text/markdown` first, so documentation sites that serve Markdown skip conversion entirely. The user agent is `Mozilla/5.0 (compatible; dsh-agent/1.0)`.
 4. **Redirect.** Followed by hand, up to 10 hops. A hop that leaves the site — different host, and neither a parent nor a child of it — is reported to the caller as `Cross-site redirect: <from> sends this URL to <to>` instead of being chased.
 5. **Dispatch.** `text/html` is cleaned (boilerplate `nav`/`header`/`footer` and cookie/sidebar/advert containers removed), converted to Markdown, and stripped of inline base64 data URIs. Other text types pass through. PDF, image, and video bodies are written to `<tmpdir>/dsh-cpa-fetch/` and reported as a path to read. Other binary types are rejected.
-6. **Bound.** The inline budget is the smaller of `maxChars` and 3% of `contextWindowTokens`; a longer body is cut and ends with `[web_fetch content truncated: showing first N of M chars]`.
+6. **Bound.** The inline budget is the smaller of `maxChars` and 3% of `contextWindowTokens`. A longer body is saved verbatim under `<tmpdir>/dsh-cpa-fetch/pages/` and the reply ends with `[web_fetch content truncated: showing first N of M chars. Full content saved to: <path>. Use the read tool with offset and limit to read it in chunks.]`, so paging needs no dedicated reader tool. When the file cannot be written the footer degrades to the byte counts alone.
+
+Spill files live in `<tmpdir>/dsh-cpa-fetch/` and `…/pages/`, and are pruned after every write and once per process: files older than `artifactTtlMs` are deleted first, then the oldest beyond `artifactMaxFiles`. Nothing survives indefinitely, and a crashed run leaves at most one TTL's worth behind.
 
 ## Error codes
 
@@ -101,31 +105,6 @@ The provider is unavailable until both `endpoint` and `apiKey` are configured. T
 | `WEB_RESPONSE_TOO_LARGE` | Body exceeds `maxBytes` |
 | `WEB_CONTENT_TYPE_MISMATCH` | Media body does not match its declared type |
 | `WEB_UNSUPPORTED_CONTENT_TYPE` | A binary type the provider will not decode |
-
-## Reading long pages (`web_read`)
-
-`web_read` splits a fetched page into sections and returns only the window you ask for:
-
-| Call | Returns |
-| --- | --- |
-| `web_read(url)` | Title, size, and the section outline |
-| `web_read(url, section=2)` | That section, up to `defaultLimit` characters |
-| `web_read(url, section=2, offset=1200)` | The rest of a section |
-| `web_read(url, offset=4000, limit=800)` | An arbitrary character window |
-
-The page is fetched, converted, and cached once per URL (`cacheTtlMs`, `cacheMaxPages`), so reading a long article in sections costs one request. Sections come from Markdown headings; a page without headings is cut into `defaultLimit`-sized parts at paragraph boundaries, so it still has an outline. The conversion keeps headings, paragraphs, lists, links, code, and tables, and drops images, media, and scripts.
-
-The tool is registered by the `web-read-cpa` row of this bundle's `cordis.patch.yml`:
-
-| Field | Default | Description |
-| --- | --- | --- |
-| `defaultLimit` | `6000` | Characters returned per call when `limit` is omitted |
-| `maxLimit` | `20000` | Largest accepted `limit` |
-| `minLimit` | `500` | Smallest accepted `limit` |
-| `cacheTtlMs` | `600000` | How long a fetched page stays cached |
-| `cacheMaxPages` | `16` | Maximum cached pages |
-
-`limit` is clamped to `minLimit`–`maxLimit`, so a smaller request still returns `minLimit` characters.
 
 ## Limitations
 

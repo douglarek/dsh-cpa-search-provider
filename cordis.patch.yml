@@ -13,14 +13,6 @@
         searchProviderId: cpa-search
         fetchProviderId: cpa-fetch
         searchTimeoutMs: 60000
-        fetchTimeoutMs: 30000
+        fetchTimeoutMs: 60000
         fetchCacheTtlMs: 900000
         fetchCacheMaxEntries: 128
-    - id: web-read-cpa
-      name: "@douglarek/dsh-cpa-search-provider/read-tool"
-      config:
-        defaultLimit: 6000
-        maxLimit: 20000
-        minLimit: 500
-        cacheTtlMs: 600000
-        cacheMaxPages: 16
